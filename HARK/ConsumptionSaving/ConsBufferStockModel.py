@@ -86,6 +86,7 @@ from HARK import _log, set_verbosity_level
 from HARK.ConsumptionSaving.ConsIndShockModel import (
     IndShockConsumerType,
     calc_boro_const_nat,
+    calc_m_nrm_min,
     get_income_shock_laws,
     solve_one_period_ConsIndShock,
     solve_one_period_ConsIndShock_continuous,
@@ -111,12 +112,16 @@ from HARK.Calibration.Income.IncomeProcesses import (
 )
 from HARK.distributions import DiscreteDistribution, PointMassAtInfimum
 from HARK.distributions.continuous import _quantile_expectation
+from HARK.utilities import next_assets_gridpoint
 
 __all__ = [
     "paper_url",
     "BufferStockConsumerType",
     "BufferStockConditions",
     "calc_buffer_stock_conditions",
+    "GoodAssetGridTop",
+    "calc_good_aXtraMax",
+    "calc_next_gridpoint_chance",
     "calc_natural_borrowing_constraint",
     "constraint_scenario",
     "init_buffer_stock",
@@ -1517,6 +1522,426 @@ def calc_buffer_stock_conditions(
 
 
 ###############################################################################
+# A top for the asset grid from which the next gridpoint is out of reach
+###############################################################################
+
+# The transitory draw's distribution is read at this many equally likely
+# points, and the search looks at this many tops between the grid's bottom and
+# its limit
+_TOP_TEST_NODES = 2000
+_TOP_TEST_SCAN = 4001
+
+TOP_FOUND = "found"
+EVERY_TOP_PASSES = "every top passes"
+NO_TOP_BELOW_LIMIT = "none below the limit"
+NO_ZERO_CHANCE = "no top has a zero chance"
+
+
+@dataclass(frozen=True)
+class GoodAssetGridTop:
+    """
+    What :func:`calc_good_aXtraMax` finds.
+
+    Attributes
+    ----------
+    status : str
+        "found": aXtraMax is the good top. "every top passes": the chance is
+        within the tolerance at every top, so the test cannot choose one, a sign
+        that the grid has too few points for it. "none below the limit": the
+        chance still exceeds the tolerance at the highest top searched. "no top
+        has a zero chance": a shock distribution leaves next period's
+        resources unbounded, so only a tolerance above zero can be met.
+    aXtraMax : float or None
+        The good top, where one is found.
+    tolerance : float
+        The chance allowed.
+    next_gridpoint : float or None
+        Where the grid's rule would put one more point above the good top.
+    passes_below : float or None
+        Tops below this value are within the tolerance too, because spending by
+        the perfect foresight rule runs assets down there whatever the shocks;
+        they are not good tops. None where the lowest top searched is not
+        within the tolerance.
+    message : str
+        What was found, in a sentence or two.
+    """
+
+    status: str
+    aXtraMax: float | None
+    tolerance: float
+    next_gridpoint: float | None
+    passes_below: float | None
+    message: str
+
+
+def _dist_cdf(dist, x):
+    """The probability that a shock distribution puts at or below each x."""
+    x = np.asarray(x, dtype=float)
+    if isinstance(dist, DiscreteDistribution):
+        atoms = np.ravel(dist.atoms)
+        return (x[..., None] >= atoms) @ np.asarray(dist.pmv, dtype=float)
+    inf, sup = _law_bounds(dist)
+    if inf == sup:
+        return (x >= inf).astype(float)
+    return np.asarray(dist.cdf(x), dtype=float)
+
+
+def _dist_points(dist, count):
+    """
+    Values and probabilities that stand for a shock distribution in a sum: a
+    discrete distribution's own atoms, the point of a distribution whose infimum
+    is its supremum, and otherwise the distribution's quantiles at the midpoints
+    of count equally likely intervals.
+    """
+    if isinstance(dist, DiscreteDistribution):
+        return np.ravel(dist.atoms).astype(float), np.asarray(dist.pmv, dtype=float)
+    inf, sup = _law_bounds(dist)
+    if inf == sup:
+        return np.array([inf]), np.array([1.0])
+    q = (np.arange(count) + 0.5) / count
+    return np.ravel(dist.ppf(q)).astype(float), np.full(count, 1.0 / count)
+
+
+class _NextGridpointTest:
+    """
+    The test that :func:`calc_good_aXtraMax` applies to a top of the asset
+    grid, for one calibration and one rule of the grid: where the next
+    gridpoint would be, the highest assets that can follow from the top, and
+    the chance of reaching the next gridpoint.
+    """
+
+    def __init__(
+        self,
+        Rfree,
+        DiscFac,
+        CRRA,
+        PermGroFac,
+        UnempPrb,
+        IncUnemp,
+        PermShkLaw,
+        TranShkLaw,
+        aXtraMin,
+        aXtraCount,
+        aXtraNestFac,
+        BoroCnstArt,
+    ):
+        R, G = float(Rfree), float(PermGroFac)
+        APFac = (R * DiscFac) ** (1.0 / CRRA)
+        if APFac >= R:
+            raise ValueError(
+                f"The Return Patience Factor is {APFac / R:.6g}: the Return "
+                "Impatience Condition (RIC) fails, so the perfect foresight rule "
+                "has no positive marginal propensity to consume."
+            )
+        if G >= R:
+            raise ValueError(
+                f"The Finite Human Wealth Factor is {G / R:.6g}: the Finite Human "
+                "Wealth Condition (FHWC) fails, so human wealth is infinite and "
+                "there is no perfect foresight rule to spend by."
+            )
+        self.R, self.G, self.APFac = R, G, APFac
+        self.MPCmin = 1.0 - APFac / R
+        self.hNrm = (G / R) / (1.0 - G / R)
+        self.grid_rule = (float(aXtraMin), int(aXtraCount), aXtraNestFac)
+
+        # Transitory income: IncUnemp in the zero-income event, and otherwise
+        # the employed draw, scaled so that mean income is one
+        prb, mu = float(UnempPrb), float(IncUnemp)
+        scale = (1.0 - prb * mu) / (1.0 - prb) if prb > 0.0 else 1.0
+        draws, weights = _dist_points(TranShkLaw, _TOP_TEST_NODES)
+        self.inc, self.inc_prb = scale * draws, (1.0 - prb) * weights
+        if prb > 0.0:
+            self.inc = np.append(self.inc, mu)
+            self.inc_prb = np.append(self.inc_prb, prb)
+        self.IncMax = max(scale * _law_bounds(TranShkLaw)[1], mu if prb > 0.0 else 0.0)
+
+        self.PermShkLaw = PermShkLaw
+        self.PermShkMin, self.PermShkMax = _law_bounds(PermShkLaw)
+
+        # The grid is of assets above the borrowing limit in force
+        WorstInc, _ = _worst_income(prb, mu, TranShkLaw)
+        BoroCnstNat = calc_natural_borrowing_constraint(R, G, WorstInc, self.PermShkMin)
+        self.BoroCnst = calc_m_nrm_min(BoroCnstArt, BoroCnstNat)
+        if not np.isfinite(self.BoroCnst):
+            raise ValueError(
+                "The natural borrowing constraint is minus infinity and no "
+                "artificial constraint is given, so there is no asset grid to top."
+            )
+        self.bounded = self.PermShkMin > 0.0 and np.isfinite(self.IncMax)
+
+    def next_gridpoint(self, aXtraMax):
+        return next_assets_gridpoint(self.grid_rule[0], aXtraMax, *self.grid_rule[1:])
+
+    def reach(self, aXtraMax):
+        """
+        The highest assets above the borrowing limit that can follow next
+        period, after spending by the perfect foresight rule, from assets at
+        the top: the most favorable permanent shock with the highest transitory
+        income. Infinite where a distribution leaves it unbounded.
+        """
+        aNrm = np.asarray(aXtraMax, dtype=float) + self.BoroCnst
+        if not self.bounded:
+            return np.full(np.shape(aNrm), np.inf)
+        with np.errstate(divide="ignore"):
+            grown = np.where(
+                aNrm >= 0.0, aNrm / self.PermShkMin, aNrm / self.PermShkMax
+            )
+        return (
+            (self.APFac / self.G) * grown
+            + (self.APFac / self.R) * self.IncMax
+            - self.MPCmin * self.hNrm
+            - self.BoroCnst
+        )
+
+    def chance(self, aXtraMax):
+        """
+        The chance that assets next period, after spending by the perfect
+        foresight rule, are at or above the next gridpoint, from assets at the
+        top.
+        """
+        tops = np.atleast_1d(np.asarray(aXtraMax, dtype=float))
+        out = np.zeros(tops.size)
+        check = self.reach(tops) > self.next_gridpoint(tops)
+        for i in np.flatnonzero(check):
+            aNrm = tops[i] + self.BoroCnst
+            aNrm_next = self.next_gridpoint(tops[i]) + self.BoroCnst
+            # Market resources at which that rule leaves assets at the next
+            # gridpoint, and what the return on assets must add to income
+            mNrm_next = (aNrm_next + self.MPCmin * self.hNrm) * self.R / self.APFac
+            gap = mNrm_next - self.inc
+            growth = self.R * aNrm / self.G
+            with np.errstate(divide="ignore", invalid="ignore"):
+                needed = growth / gap
+                if growth > 0.0:
+                    # a permanent shock at or below needed, or income alone
+                    prb = np.where(gap > 0.0, _dist_cdf(self.PermShkLaw, needed), 1.0)
+                elif growth == 0.0:
+                    prb = (gap <= 0.0).astype(float)
+                else:
+                    # debt: it takes a permanent shock at or above needed
+                    prb = np.where(
+                        gap < 0.0, 1.0 - _dist_cdf(self.PermShkLaw, needed), 0.0
+                    )
+            out[i] = float(np.dot(self.inc_prb, prb))
+        return out
+
+    def exceeds(self, aXtraMax, tolerance):
+        if tolerance == 0.0:
+            return self.reach(aXtraMax) > self.next_gridpoint(aXtraMax)
+        return self.chance(aXtraMax) > tolerance
+
+
+def calc_next_gridpoint_chance(
+    aXtraMax,
+    Rfree,
+    DiscFac,
+    CRRA,
+    PermGroFac,
+    UnempPrb,
+    IncUnemp,
+    PermShkLaw,
+    TranShkLaw,
+    aXtraMin,
+    aXtraCount,
+    aXtraNestFac,
+    BoroCnstArt=None,
+):
+    r"""
+    The chance that a consumer whose end-of-period assets are at the top of the
+    asset grid, and who spends next period by the perfect foresight rule, ends
+    that period with assets at or above the next gridpoint: the test that
+    :func:`calc_good_aXtraMax` applies to a top. See there for the parameters.
+
+    Parameters
+    ----------
+    aXtraMax : float or np.ndarray
+        The top of the grid of assets above the borrowing limit, or several.
+
+    Returns
+    -------
+    float or np.ndarray
+        The chance, from each top.
+    """
+    test = _NextGridpointTest(
+        Rfree,
+        DiscFac,
+        CRRA,
+        PermGroFac,
+        UnempPrb,
+        IncUnemp,
+        PermShkLaw,
+        TranShkLaw,
+        aXtraMin,
+        aXtraCount,
+        aXtraNestFac,
+        BoroCnstArt,
+    )
+    chance = test.chance(aXtraMax)
+    return float(chance[0]) if np.ndim(aXtraMax) == 0 else chance
+
+
+def calc_good_aXtraMax(
+    Rfree,
+    DiscFac,
+    CRRA,
+    PermGroFac,
+    UnempPrb,
+    IncUnemp,
+    PermShkLaw,
+    TranShkLaw,
+    aXtraMin,
+    aXtraCount,
+    aXtraNestFac,
+    BoroCnstArt=None,
+    tolerance=0.0,
+    aXtraMaxLimit=1e12,
+):
+    r"""
+    Find a good top for the asset grid, from the calibration, the distributions
+    of the shocks and the rule that places the gridpoints. It solves no model, needs
+    no agent and changes nothing;
+    :meth:`BufferStockConsumerType.get_good_aXtraMax` calls it with an agent's
+    parameters.
+
+    The test of a top. A consumer ends a period with assets at the top
+    gridpoint, :math:`a`. Next period their market resources are
+    :math:`m' = a R/(G\psi) + \xi`, and they spend by the perfect foresight
+    rule, :math:`c = \underline{\kappa}(m' + h)`: the minimal MPC times total
+    wealth, market resources plus human wealth. The top passes if the chance
+    that their assets are then at or above the next gridpoint is zero, or
+    within the tolerance. The next gridpoint is where the rule of
+    :func:`HARK.utilities.make_assets_grid` would put one more point above the
+    top (:func:`HARK.utilities.next_assets_gridpoint`).
+
+    A good top is the lowest top from which the chance stays within the
+    tolerance at every higher top. The gridpoints of a nested grid spread apart
+    as they rise, while a shock moves assets in proportion, so there is a height
+    from which the gap to the next gridpoint is too wide for the shocks to
+    carry the consumer across it. A top lower down can pass for another reason:
+    spending by the perfect foresight rule there runs assets down whatever the
+    shocks. Such a top is not a good top, and passes_below reports where they
+    end.
+
+    Parameters
+    ----------
+    Rfree : float
+        Interest factor R.
+    DiscFac : float
+        Discount factor :math:`\beta`.
+    CRRA : float
+        Relative risk aversion :math:`\rho`.
+    PermGroFac : float
+        Growth factor of permanent income G.
+    UnempPrb : float
+        Probability of the zero-income event.
+    IncUnemp : float
+        Income in that event.
+    PermShkLaw, TranShkLaw : Distribution
+        The distributions of the permanent shock and of the transitory draw
+        when income is not zero, as :class:`BufferStockConsumerType` holds them.
+        The chance is taken under these distributions, not under a
+        discretization of them.
+    aXtraMin : float
+        Minimum value of the grid of assets above the borrowing limit.
+    aXtraCount : int
+        Number of points in that grid.
+    aXtraNestFac : int
+        Level of exponential nesting of that grid; -1 is a linear grid.
+    BoroCnstArt : float or None, optional
+        Artificial borrowing constraint. The grid is of assets above the
+        borrowing limit in force.
+    tolerance : float, optional
+        The chance allowed, by default zero. A chance of zero needs a permanent
+        shock bounded away from zero and a bounded transitory income.
+    aXtraMaxLimit : float, optional
+        The highest top searched, by default 1e12.
+
+    Returns
+    -------
+    GoodAssetGridTop
+        The good top with the next gridpoint above it, or why there is none:
+        see :class:`GoodAssetGridTop`.
+    """
+    if tolerance < 0.0:
+        raise ValueError("The tolerance is a probability: zero or more.")
+    test = _NextGridpointTest(
+        Rfree,
+        DiscFac,
+        CRRA,
+        PermGroFac,
+        UnempPrb,
+        IncUnemp,
+        PermShkLaw,
+        TranShkLaw,
+        aXtraMin,
+        aXtraCount,
+        aXtraNestFac,
+        BoroCnstArt,
+    )
+    if tolerance == 0.0 and not test.bounded:
+        unbounded = (
+            "the permanent shock has no positive lower bound"
+            if test.PermShkMin <= 0.0
+            else "transitory income has no upper bound"
+        )
+        return GoodAssetGridTop(
+            NO_ZERO_CHANCE,
+            None,
+            0.0,
+            None,
+            None,
+            f"No top has a zero chance: {unbounded}, so next period's resources "
+            "are unbounded. Give a tolerance above zero.",
+        )
+
+    tops = np.geomspace(2.0 * aXtraMin, aXtraMaxLimit, _TOP_TEST_SCAN)
+    over = test.exceeds(tops, tolerance)
+    if not np.any(over):
+        return GoodAssetGridTop(
+            EVERY_TOP_PASSES,
+            None,
+            tolerance,
+            None,
+            None,
+            "The chance is within the tolerance at every top: the gaps between "
+            "gridpoints are too wide for the shocks at every height, so the test "
+            "cannot choose a top. The grid needs more points, or some other "
+            "change.",
+        )
+
+    def excess(aXtraMax):
+        if tolerance == 0.0:
+            return float(test.reach(aXtraMax) - test.next_gridpoint(aXtraMax))
+        return float(test.chance(aXtraMax)[0] - tolerance)
+
+    first, last = np.flatnonzero(over)[[0, -1]]
+    passes_below = None
+    if first > 0:
+        passes_below = float(brentq(excess, tops[first - 1], tops[first], rtol=1e-12))
+    if last == tops.size - 1:
+        return GoodAssetGridTop(
+            NO_TOP_BELOW_LIMIT,
+            None,
+            tolerance,
+            None,
+            passes_below,
+            f"No good top below {aXtraMaxLimit:g}: the chance still exceeds the "
+            "tolerance there. The grid's gaps widen too slowly for this many "
+            "points.",
+        )
+    top = float(brentq(excess, tops[last], tops[last + 1], rtol=1e-12))
+    return GoodAssetGridTop(
+        TOP_FOUND,
+        top,
+        tolerance,
+        float(test.next_gridpoint(top)),
+        passes_below,
+        "The lowest top from which the chance of reaching the next gridpoint "
+        "stays within the tolerance at every higher top.",
+    )
+
+
+###############################################################################
 # The agent type
 ###############################################################################
 
@@ -1735,6 +2160,32 @@ class BufferStockConsumerType(IndShockConsumerType):
             self.PermShkLaw,
             self.TranShkLaw,
             self.BoroCnstArt,
+        )
+
+    def get_good_aXtraMax(self, tolerance=0.0):
+        """
+        Return a good top for this agent's asset grid, from
+        :func:`calc_good_aXtraMax`: the lowest aXtraMax from which, and from
+        every higher one, a consumer at the top gridpoint who spends by the
+        perfect foresight rule has no chance (or a chance within tolerance) of
+        reaching the next gridpoint that the grid's rule would place. It uses
+        the agent's aXtraMin, aXtraCount and aXtraNestFac, not its aXtraMax or
+        aXtraExtra, solves nothing, and changes nothing on the agent.
+        """
+        return calc_good_aXtraMax(
+            self.Rfree[0],
+            self.DiscFac,
+            self.CRRA,
+            self.PermGroFac[0],
+            self.UnempPrb,
+            self.IncUnemp,
+            self.PermShkLaw,
+            self.TranShkLaw,
+            self.aXtraMin,
+            self.aXtraCount,
+            self.aXtraNestFac,
+            BoroCnstArt=self.BoroCnstArt,
+            tolerance=tolerance,
         )
 
     def constraint_scenario(self):

@@ -12,6 +12,7 @@ from HARK.utilities import (
     make_assets_grid,
     get_lorenz_shares,
     make_grid_exp_mult,
+    next_assets_gridpoint,
     calc_subpop_avg,
     kernel_regression,
     determine_platform,
@@ -49,6 +50,39 @@ class testMakeGridExpMult(unittest.TestCase):
         self.assertAlmostEqual(grid.size, self.N)
         self.assertAlmostEqual(grid[0], self.bot)
         self.assertAlmostEqual(grid[-1], self.top)
+
+
+class testNextAssetsGridpoint(unittest.TestCase):
+    bot = 0.001
+    top = 20.0
+    N = 48
+
+    def test_it_continues_the_rule_of_the_grid(self):
+        # One more point, up to the next gridpoint, leaves the grid's points in place
+        for nest in (-1, 0, 1, 3, 5):
+            nxt = next_assets_gridpoint(self.bot, self.top, self.N, nest)
+            self.assertGreater(nxt, self.top)
+            grid = make_assets_grid(self.bot, self.top, self.N, None, nest)
+            longer = make_assets_grid(self.bot, nxt, self.N + 1, None, nest)
+            self.assertTrue(np.allclose(longer[:-1], grid, rtol=1e-12, atol=0.0))
+
+    def test_the_default_grid(self):
+        self.assertAlmostEqual(
+            next_assets_gridpoint(self.bot, self.top, self.N, 3), 24.2932, places=4
+        )
+
+    def test_several_tops_at_once(self):
+        tops = np.array([5.0, 20.0, 100.0])
+        nxt = next_assets_gridpoint(self.bot, tops, self.N, 3)
+        self.assertEqual(nxt.shape, tops.shape)
+        for top, value in zip(tops, nxt):
+            self.assertEqual(next_assets_gridpoint(self.bot, top, self.N, 3), value)
+        # The gaps of a nested grid widen with its top
+        self.assertTrue(np.all(np.diff(nxt / tops) > 0.0))
+
+    def test_a_nesting_that_is_no_rule(self):
+        with self.assertRaises(ValueError):
+            next_assets_gridpoint(self.bot, self.top, self.N, 1.5)
 
 
 class testGetLorenzShares(unittest.TestCase):
