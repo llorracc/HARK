@@ -184,6 +184,52 @@ def make_assets_grid(aXtraMin, aXtraMax, aXtraCount, aXtraExtra, aXtraNestFac):
     return aXtraGrid
 
 
+def next_assets_gridpoint(aXtraMin, aXtraMax, aXtraCount, aXtraNestFac):
+    """
+    Where the rule of :func:`make_assets_grid` would put one more point above
+    aXtraMax: the grid's own spacing, carried one step further. The grid that
+    the rule makes with aXtraCount + 1 points up to the value returned has the
+    grid of aXtraCount points up to aXtraMax as its first aXtraCount points.
+    Extra points given to make_assets_grid are no part of its rule.
+
+    Parameters
+    ----------
+    aXtraMin: float
+        Minimum value for the assets-above-minimum grid.
+    aXtraMax: float or np.ndarray
+        Maximum value for the assets-above-minimum grid, or several of them.
+    aXtraCount: int
+        Number of nodes in the assets-above-minimum grid.
+    aXtraNestFac: int
+        Level of exponential nesting for grid. If -1, the grid is linearly spaced.
+
+    Returns
+    -------
+    float or np.ndarray
+        The next gridpoint above each aXtraMax.
+    """
+    top = np.asarray(aXtraMax, dtype=float)
+    steps = aXtraCount - 1
+    if aXtraNestFac == -1:
+        nxt = top + (top - aXtraMin) / steps
+    elif (aXtraNestFac >= 0) and isinstance(aXtraNestFac, (int, np.integer)):
+        if aXtraNestFac == 0:
+            nxt = top * (top / aXtraMin) ** (1.0 / steps)
+        else:
+            lo, hi = aXtraMin, top
+            for j in range(aXtraNestFac):
+                lo = np.log(lo + 1)
+                hi = np.log(hi + 1)
+            nxt = hi + (hi - lo) / steps
+            for j in range(aXtraNestFac):
+                nxt = np.exp(nxt) - 1
+    else:
+        raise ValueError(
+            "Please ensure aXtraNestFac is either -1 or a positive integer."
+        )
+    return float(nxt) if np.ndim(aXtraMax) == 0 else nxt
+
+
 # ==============================================================================
 # ============== Functions for generating state space grids  ===================
 # ==============================================================================
